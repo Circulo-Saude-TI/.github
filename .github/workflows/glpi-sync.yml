@@ -18,9 +18,13 @@ on:
 jobs:
   sync-glpi:
     runs-on: self-hosted
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - name: Notify GLPI
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           GLPI_BASE_URL: ${{ secrets.GLPI_BASE_URL }}
           GLPI_APP_TOKEN: ${{ secrets.GLPI_APP_TOKEN }}
           GLPI_USER_TOKEN: ${{ secrets.GLPI_USER_TOKEN }}
@@ -29,6 +33,7 @@ jobs:
           REPO: ${{ github.repository }}
           ACTOR: ${{ github.actor }}
           REF_NAME: ${{ github.ref_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_ACTION: ${{ github.event.action }}
@@ -37,10 +42,6 @@ jobs:
         run: |
           python3 - <<'EOF'
           import json, os, re, urllib.error, urllib.parse, urllib.request
-
-          base = os.environ["GLPI_BASE_URL"].rstrip("/")
-          app_token = os.environ["GLPI_APP_TOKEN"]
-          user_token = os.environ["GLPI_USER_TOKEN"]
 
           ticket_id = None
           manual_id = os.environ.get("INPUT_TICKET_ID", "").strip()
@@ -65,6 +66,42 @@ jobs:
           event = os.environ["EVENT_NAME"]
           repo = os.environ["REPO"]
           actor = os.environ["ACTOR"]
+          ticket_url = f"https://chamados.circulosaude.com.br/front/ticket.form.php?id={ticket_id}"
+
+          # 1. Comment clickable GLPI link on Pull Request
+          if event == "pull_request" and os.environ.get("PR_ACTION") in ("opened", "reopened"):
+              pr_number = os.environ.get("PR_NUMBER", "").strip()
+              gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+              if pr_number and gh_token:
+                  gh_headers = {
+                      "Authorization": f"Bearer {gh_token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "User-Agent": "circulo-glpi-sync",
+                  }
+                  comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+                  try:
+                      req_list = urllib.request.Request(comments_url, headers=gh_headers)
+                      with urllib.request.urlopen(req_list, timeout=15) as r:
+                          existing = json.loads(r.read().decode("utf-8"))
+                      already_posted = any(ticket_url in (c.get("body") or "") for c in existing)
+                      if not already_posted:
+                          body = json.dumps({
+                              "body": f"🎫 **Chamado GLPI vinculado:** [GLPI-#{ticket_id}]({ticket_url})"
+                          }).encode("utf-8")
+                          req_post = urllib.request.Request(comments_url, data=body, method="POST", headers=gh_headers)
+                          with urllib.request.urlopen(req_post, timeout=15):
+                              print(f"Link do chamado GLPI-#{ticket_id} comentado no PR #{pr_number}.")
+                  except Exception as e:
+                      print(f"::warning::Não foi possível comentar no PR #{pr_number}: {e}")
+
+          # 2. Post internal followup to GLPI API
+          base = os.environ.get("GLPI_BASE_URL", "").rstrip("/")
+          app_token = os.environ.get("GLPI_APP_TOKEN", "")
+          user_token = os.environ.get("GLPI_USER_TOKEN", "")
+          if not (base and app_token and user_token):
+              print("::warning::Secrets do GLPI não configurados; pulando atualização na API do GLPI.")
+              raise SystemExit(0)
 
           if event == "create":
               branch = os.environ["REF_NAME"]
@@ -79,7 +116,7 @@ jobs:
               action = os.environ.get("PR_ACTION", "")
               if action == "closed" and os.environ.get("PR_MERGED") == "true":
                   status_txt = "Pull Request MERGEADO"
-              elif action == "opened":
+              elif action in ("opened", "reopened"):
                   status_txt = "Pull Request ABERTO"
               else:
                   raise SystemExit(0)
@@ -109,37 +146,39 @@ jobs:
                       return json.loads(resp.read().decode("utf-8"))
               except urllib.error.HTTPError as e:
                   err_body = e.read().decode("utf-8", errors="replace")
-                  print(f"GLPI HTTP {e.code} em {path}: {err_body}")
+                  print(f"::warning::GLPI HTTP {e.code} em {path}: {err_body}")
                   raise
 
-          session = api(
-              "/initSession",
-              headers={"App-Token": app_token, "Authorization": f"user_token {user_token}"},
-          )
-          session_token = session["session_token"]
-
           try:
-              api(
-                  f"/Ticket/{ticket_id}/ITILFollowup",
-                  method="POST",
-                  headers={
-                      "App-Token": app_token,
-                      "Session-Token": session_token,
-                      "Content-Type": "application/json",
-                  },
-                  body={
-                      "input": {
-                          "items_id": ticket_id,
-                          "itemtype": "Ticket",
-                          "content": msg,
-                          "is_private": 1,
-                      }
-                  },
+              session = api(
+                  "/initSession",
+                  headers={"App-Token": app_token, "Authorization": f"user_token {user_token}"},
               )
-              print(f"Chamado GLPI #{ticket_id} atualizado com sucesso.")
-          finally:
+              session_token = session["session_token"]
               try:
-                  api("/killSession", headers={"App-Token": app_token, "Session-Token": session_token})
-              except Exception:
-                  pass
+                  api(
+                      f"/Ticket/{ticket_id}/ITILFollowup",
+                      method="POST",
+                      headers={
+                          "App-Token": app_token,
+                          "Session-Token": session_token,
+                          "Content-Type": "application/json",
+                      },
+                      body={
+                          "input": {
+                              "items_id": ticket_id,
+                              "itemtype": "Ticket",
+                              "content": msg,
+                              "is_private": 1,
+                          }
+                      },
+                  )
+                  print(f"Chamado GLPI #{ticket_id} atualizado com sucesso.")
+              finally:
+                  try:
+                      api("/killSession", headers={"App-Token": app_token, "Session-Token": session_token})
+                  except Exception:
+                      pass
+          except Exception as e:
+              print(f"::warning::Sincronização com API do GLPI falhou (não bloqueante): {e}")
           EOF
