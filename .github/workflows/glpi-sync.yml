@@ -1,0 +1,140 @@
+name: GLPI Ticket Sync
+
+on:
+  workflow_call:
+    inputs:
+      ticket_id:
+        description: "Optional GLPI ticket ID for manual test"
+        required: false
+        type: string
+    secrets:
+      GLPI_BASE_URL:
+        required: true
+      GLPI_APP_TOKEN:
+        required: true
+      GLPI_USER_TOKEN:
+        required: true
+
+jobs:
+  sync-glpi:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify GLPI
+        env:
+          GLPI_BASE_URL: ${{ secrets.GLPI_BASE_URL }}
+          GLPI_APP_TOKEN: ${{ secrets.GLPI_APP_TOKEN }}
+          GLPI_USER_TOKEN: ${{ secrets.GLPI_USER_TOKEN }}
+          INPUT_TICKET_ID: ${{ inputs.ticket_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, urllib.parse, urllib.request
+
+          base = os.environ["GLPI_BASE_URL"].rstrip("/")
+          app_token = os.environ["GLPI_APP_TOKEN"]
+          user_token = os.environ["GLPI_USER_TOKEN"]
+
+          ticket_id = None
+          manual_id = os.environ.get("INPUT_TICKET_ID", "").strip()
+          if manual_id.isdigit():
+              ticket_id = int(manual_id)
+          else:
+              candidates = [
+                  os.environ.get("PR_HEAD_REF", ""),
+                  os.environ.get("REF_NAME", ""),
+                  os.environ.get("PR_TITLE", ""),
+              ]
+              for text in candidates:
+                  m = re.search(r"GLPI-#(\d+)", text, re.IGNORECASE)
+                  if m:
+                      ticket_id = int(m.group(1))
+                      break
+
+          if not ticket_id:
+              print("Nenhum padrão GLPI-#<numero> encontrado. Ignorando.")
+              raise SystemExit(0)
+
+          event = os.environ["EVENT_NAME"]
+          repo = os.environ["REPO"]
+          actor = os.environ["ACTOR"]
+
+          if event == "create":
+              branch = os.environ["REF_NAME"]
+              encoded_branch = urllib.parse.quote(branch, safe="/")
+              msg = (
+                  f"[GitHub] Branch criada por {actor}\n"
+                  f"Repositório: {repo}\n"
+                  f"Branch: {branch}\n"
+                  f"Link: https://github.com/{repo}/tree/{encoded_branch}"
+              )
+          elif event == "pull_request":
+              action = os.environ.get("PR_ACTION", "")
+              if action == "closed" and os.environ.get("PR_MERGED") == "true":
+                  status_txt = "Pull Request MERGEADO"
+              elif action == "opened":
+                  status_txt = "Pull Request ABERTO"
+              else:
+                  raise SystemExit(0)
+              branch = os.environ.get("PR_HEAD_REF", "")
+              msg = (
+                  f"[GitHub] {status_txt} por {actor}\n"
+                  f"Repositório: {repo}\n"
+                  f"Título: {os.environ.get('PR_TITLE', '')}\n"
+                  f"Branch: {branch}\n"
+                  f"PR: {os.environ.get('PR_URL', '')}"
+              )
+          elif event == "workflow_dispatch":
+              msg = (
+                  f"[GitHub] Teste manual de integração GLPI por {actor}\n"
+                  f"Repositório: {repo}\n"
+                  f"Branch: {os.environ['REF_NAME']}"
+              )
+          else:
+              raise SystemExit(0)
+
+          def api(path, method="GET", headers=None, body=None):
+              req = urllib.request.Request(f"{base}{path}", method=method, headers=headers or {})
+              if body is not None:
+                  req.data = json.dumps(body).encode("utf-8")
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          session = api(
+              "/initSession",
+              headers={"App-Token": app_token, "Authorization": f"user_token {user_token}"},
+          )
+          session_token = session["session_token"]
+
+          try:
+              api(
+                  f"/Ticket/{ticket_id}/ITILFollowup",
+                  method="POST",
+                  headers={
+                      "App-Token": app_token,
+                      "Session-Token": session_token,
+                      "Content-Type": "application/json",
+                  },
+                  body={
+                      "input": {
+                          "items_id": ticket_id,
+                          "itemtype": "Ticket",
+                          "content": msg,
+                          "is_private": 1,
+                      }
+                  },
+              )
+              print(f"Chamado GLPI #{ticket_id} atualizado com sucesso.")
+          finally:
+              try:
+                  api("/killSession", headers={"App-Token": app_token, "Session-Token": session_token})
+              except Exception:
+                  pass
+          EOF
