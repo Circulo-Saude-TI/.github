@@ -43,49 +43,160 @@ jobs:
           python3 - <<'EOF'
           import json, os, re, urllib.error, urllib.parse, urllib.request
 
+          def find_ticket_id(*texts):
+              for text in texts:
+                  m = re.search(r"GLPI-#(\d+)", text or "", re.IGNORECASE)
+                  if m:
+                      return int(m.group(1))
+              return None
+
+          event = os.environ["EVENT_NAME"]
+          repo = os.environ["REPO"]
+          actor = os.environ["ACTOR"]
+          gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+          gh_headers = {
+              "Authorization": f"Bearer {gh_token}",
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "circulo-glpi-sync",
+          }
+
+          base = os.environ.get("GLPI_BASE_URL", "").rstrip("/")
+          app_token = os.environ.get("GLPI_APP_TOKEN", "")
+          user_token = os.environ.get("GLPI_USER_TOKEN", "")
+
+          def glpi_api(path, method="GET", headers=None, body=None):
+              req = urllib.request.Request(f"{base}{path}", method=method, headers=headers or {})
+              if body is not None:
+                  req.data = json.dumps(body).encode("utf-8")
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="replace")
+                  print(f"::warning::GLPI HTTP {e.code} em {path}: {err_body}")
+                  raise
+
+          def with_glpi_session(fn):
+              if not (base and app_token and user_token):
+                  print("::warning::Secrets do GLPI não configurados; pulando atualização na API do GLPI.")
+                  return
+              try:
+                  session = glpi_api(
+                      "/initSession",
+                      headers={"App-Token": app_token, "Authorization": f"user_token {user_token}"},
+                  )
+                  session_token = session["session_token"]
+                  try:
+                      fn(session_token)
+                  finally:
+                      try:
+                          glpi_api("/killSession", headers={"App-Token": app_token, "Session-Token": session_token})
+                      except Exception:
+                          pass
+              except Exception as e:
+                  print(f"::warning::Sincronização com API do GLPI falhou (não bloqueante): {e}")
+
+          # Handle PUSH: create a TicketTask in GLPI for each commit with changed files + commit message
+          if event == "push":
+              with open(os.environ["GITHUB_EVENT_PATH"], "r", encoding="utf-8") as f:
+                  ev = json.load(f)
+              if ev.get("deleted"):
+                  raise SystemExit(0)
+              commits = ev.get("commits") or []
+              branch = os.environ.get("REF_NAME", "")
+              tasks = []
+              for c in commits:
+                  msg_txt = (c.get("message") or "").strip()
+                  t_id = find_ticket_id(msg_txt, branch)
+                  if not t_id:
+                      continue
+                  sha = c.get("id", "")
+                  author = (c.get("author") or {}).get("name") or actor
+                  commit_url = c.get("url") or f"https://github.com/{repo}/commit/{sha}"
+                  files_lines = []
+                  if gh_token and sha:
+                      try:
+                          req_c = urllib.request.Request(
+                              f"https://api.github.com/repos/{repo}/commits/{sha}",
+                              headers=gh_headers,
+                          )
+                          with urllib.request.urlopen(req_c, timeout=15) as r:
+                              c_detail = json.loads(r.read().decode("utf-8"))
+                          files = c_detail.get("files") or []
+                          status_map = {"added": "A", "modified": "M", "removed": "D", "renamed": "R"}
+                          for fl in files[:50]:
+                              st = status_map.get(fl.get("status", ""), "*")
+                              files_lines.append(f"- [{st}] {fl.get('filename', '')}")
+                          if len(files) > 50:
+                              files_lines.append(f"... e mais {len(files) - 50} arquivo(s)")
+                      except Exception as e:
+                          files_lines.append(f"(erro ao listar objetos: {e})")
+                  files_block = "\n".join(files_lines) if files_lines else "- (nenhum objeto listado)"
+                  content = (
+                      f"[GitHub Commit] {sha[:7]} por {author}\n"
+                      f"Repositório: {repo}\n"
+                      f"Branch: {branch}\n\n"
+                      f"Comentário do commit:\n{msg_txt}\n\n"
+                      f"Objetos alterados:\n{files_block}\n\n"
+                      f"Link: {commit_url}"
+                  )
+                  tasks.append((t_id, content))
+              if not tasks:
+                  print("Nenhum commit com padrão GLPI-#<numero>. Ignorando.")
+                  raise SystemExit(0)
+
+              def send_tasks(session_token):
+                  for t_id, content in tasks:
+                      glpi_api(
+                          f"/Ticket/{t_id}/TicketTask",
+                          method="POST",
+                          headers={
+                              "App-Token": app_token,
+                              "Session-Token": session_token,
+                              "Content-Type": "application/json",
+                          },
+                          body={
+                              "input": {
+                                  "tickets_id": t_id,
+                                  "content": content,
+                                  "is_private": 1,
+                                  "state": 2,
+                              }
+                          },
+                      )
+                      print(f"Tarefa registrada no chamado GLPI #{t_id}.")
+
+              with_glpi_session(send_tasks)
+              raise SystemExit(0)
+
+          # Handle create / pull_request / workflow_dispatch
           ticket_id = None
           manual_id = os.environ.get("INPUT_TICKET_ID", "").strip()
           if manual_id.isdigit():
               ticket_id = int(manual_id)
           else:
-              candidates = [
+              ticket_id = find_ticket_id(
                   os.environ.get("PR_HEAD_REF", ""),
                   os.environ.get("REF_NAME", ""),
                   os.environ.get("PR_TITLE", ""),
-              ]
-              for text in candidates:
-                  m = re.search(r"GLPI-#(\d+)", text, re.IGNORECASE)
-                  if m:
-                      ticket_id = int(m.group(1))
-                      break
+              )
 
           if not ticket_id:
               print("Nenhum padrão GLPI-#<numero> encontrado. Ignorando.")
               raise SystemExit(0)
 
-          event = os.environ["EVENT_NAME"]
-          repo = os.environ["REPO"]
-          actor = os.environ["ACTOR"]
           ticket_url = f"https://chamados.circulosaude.com.br/front/ticket.form.php?id={ticket_id}"
 
-          # 1. Comment clickable GLPI link on Pull Request
           if event == "pull_request" and os.environ.get("PR_ACTION") in ("opened", "reopened"):
               pr_number = os.environ.get("PR_NUMBER", "").strip()
-              gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
               if pr_number and gh_token:
-                  gh_headers = {
-                      "Authorization": f"Bearer {gh_token}",
-                      "Accept": "application/vnd.github+json",
-                      "Content-Type": "application/json",
-                      "User-Agent": "circulo-glpi-sync",
-                  }
                   comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
                   try:
                       req_list = urllib.request.Request(comments_url, headers=gh_headers)
                       with urllib.request.urlopen(req_list, timeout=15) as r:
                           existing = json.loads(r.read().decode("utf-8"))
-                      already_posted = any(ticket_url in (c.get("body") or "") for c in existing)
-                      if not already_posted:
+                      if not any(ticket_url in (c.get("body") or "") for c in existing):
                           body = json.dumps({
                               "body": f"🎫 **Chamado GLPI vinculado:** [GLPI-#{ticket_id}]({ticket_url})"
                           }).encode("utf-8")
@@ -94,14 +205,6 @@ jobs:
                               print(f"Link do chamado GLPI-#{ticket_id} comentado no PR #{pr_number}.")
                   except Exception as e:
                       print(f"::warning::Não foi possível comentar no PR #{pr_number}: {e}")
-
-          # 2. Post internal followup to GLPI API
-          base = os.environ.get("GLPI_BASE_URL", "").rstrip("/")
-          app_token = os.environ.get("GLPI_APP_TOKEN", "")
-          user_token = os.environ.get("GLPI_USER_TOKEN", "")
-          if not (base and app_token and user_token):
-              print("::warning::Secrets do GLPI não configurados; pulando atualização na API do GLPI.")
-              raise SystemExit(0)
 
           if event == "create":
               branch = os.environ["REF_NAME"]
@@ -120,12 +223,11 @@ jobs:
                   status_txt = "Pull Request ABERTO"
               else:
                   raise SystemExit(0)
-              branch = os.environ.get("PR_HEAD_REF", "")
               msg = (
                   f"[GitHub] {status_txt} por {actor}\n"
                   f"Repositório: {repo}\n"
                   f"Título: {os.environ.get('PR_TITLE', '')}\n"
-                  f"Branch: {branch}\n"
+                  f"Branch: {os.environ.get('PR_HEAD_REF', '')}\n"
                   f"PR: {os.environ.get('PR_URL', '')}"
               )
           elif event == "workflow_dispatch":
@@ -137,48 +239,25 @@ jobs:
           else:
               raise SystemExit(0)
 
-          def api(path, method="GET", headers=None, body=None):
-              req = urllib.request.Request(f"{base}{path}", method=method, headers=headers or {})
-              if body is not None:
-                  req.data = json.dumps(body).encode("utf-8")
-              try:
-                  with urllib.request.urlopen(req, timeout=15) as resp:
-                      return json.loads(resp.read().decode("utf-8"))
-              except urllib.error.HTTPError as e:
-                  err_body = e.read().decode("utf-8", errors="replace")
-                  print(f"::warning::GLPI HTTP {e.code} em {path}: {err_body}")
-                  raise
-
-          try:
-              session = api(
-                  "/initSession",
-                  headers={"App-Token": app_token, "Authorization": f"user_token {user_token}"},
+          def send_followup(session_token):
+              glpi_api(
+                  f"/Ticket/{ticket_id}/ITILFollowup",
+                  method="POST",
+                  headers={
+                      "App-Token": app_token,
+                      "Session-Token": session_token,
+                      "Content-Type": "application/json",
+                  },
+                  body={
+                      "input": {
+                          "items_id": ticket_id,
+                          "itemtype": "Ticket",
+                          "content": msg,
+                          "is_private": 1,
+                      }
+                  },
               )
-              session_token = session["session_token"]
-              try:
-                  api(
-                      f"/Ticket/{ticket_id}/ITILFollowup",
-                      method="POST",
-                      headers={
-                          "App-Token": app_token,
-                          "Session-Token": session_token,
-                          "Content-Type": "application/json",
-                      },
-                      body={
-                          "input": {
-                              "items_id": ticket_id,
-                              "itemtype": "Ticket",
-                              "content": msg,
-                              "is_private": 1,
-                          }
-                      },
-                  )
-                  print(f"Chamado GLPI #{ticket_id} atualizado com sucesso.")
-              finally:
-                  try:
-                      api("/killSession", headers={"App-Token": app_token, "Session-Token": session_token})
-                  except Exception:
-                      pass
-          except Exception as e:
-              print(f"::warning::Sincronização com API do GLPI falhou (não bloqueante): {e}")
+              print(f"Chamado GLPI #{ticket_id} atualizado com sucesso.")
+
+          with_glpi_session(send_followup)
           EOF
